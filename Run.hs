@@ -295,11 +295,16 @@ generate transformer st tokenizer sampler prompt steps = do
       loop !pos !token !promptIndex !startMs
         | pos >= steps = finish pos startMs
         | otherwise = do
-            forward transformer st token pos
+            forwardBody transformer st token pos
             next <-
               if promptIndex < promptLen - 1
                 then pure (promptTokens !! (promptIndex + 1))
-                else sampleToken sampler (rsLogits st)
+                else
+                  if spTemperature sampler == 0
+                    then logitsArgmax transformer st
+                    else do
+                      writeLogits transformer st
+                      sampleToken sampler (rsLogits st)
             let pos' = pos + 1
             if next == 1
               then finish pos' startMs
@@ -313,8 +318,8 @@ generate transformer st tokenizer sampler prompt steps = do
                 loop pos' next (promptIndex + 1) nowStart
   loop 0 firstTok 0 Nothing
 
-forward :: Transformer -> RunState -> Int -> Int -> IO ()
-forward tr st token pos =
+forwardBody :: Transformer -> RunState -> Int -> Int -> IO ()
+forwardBody tr st token pos =
   withFloatPtr tr $ \basePtr -> do
     let cfg = trConfig tr
         w = trWeights tr
@@ -349,7 +354,51 @@ forward tr st token pos =
               loopLayers (layer + 1)
     loopLayers 0
     rmsnorm (rsX st) (rsX st) basePtr (wRmsFinal w) dim
+{-# INLINE forwardBody #-}
+
+writeLogits :: Transformer -> RunState -> IO ()
+writeLogits tr st =
+  withFloatPtr tr $ \basePtr -> do
+    let cfg = trConfig tr
+        w = trWeights tr
     matmul basePtr (rsLogits st) (rsX st) (wCls w) dim (cfgVocabSize cfg)
+ where
+  cfg = trConfig tr
+  w = trWeights tr
+  dim = cfgDim cfg
+{-# INLINE writeLogits #-}
+
+logitsArgmax :: Transformer -> RunState -> IO Int
+logitsArgmax tr st =
+  withFloatPtr tr $ \basePtr -> do
+    let cfg = trConfig tr
+        w = trWeights tr
+        dim = cfgDim cfg
+        vocabSize = cfgVocabSize cfg
+        weightOff = wCls w
+    first <- dotRow basePtr weightOff dim (rsX st) 0
+    go basePtr weightOff dim vocabSize 1 0 first
+ where
+  go !basePtr !weightOff !dim !vocabSize !i !bestIdx !bestVal
+    | i == vocabSize = pure bestIdx
+    | otherwise = do
+        val <- dotRow basePtr (weightOff + i * dim) dim (rsX st) 0
+        if val > bestVal
+          then go basePtr weightOff dim vocabSize (i + 1) i val
+          else go basePtr weightOff dim vocabSize (i + 1) bestIdx bestVal
+{-# INLINE logitsArgmax #-}
+
+dotRow :: Ptr Float -> Int -> Int -> IOUArray Int Float -> Int -> IO Float
+dotRow basePtr weightOff n input row = go 0 0
+ where
+  rowOff = weightOff + row * n
+  go !j !acc
+    | j == n = pure acc
+    | otherwise = do
+        x <- unsafeRead input j
+        w <- peekElemOff basePtr (rowOff + j)
+        go (j + 1) (acc + w * x)
+{-# INLINE dotRow #-}
 
 copyEmbedding :: Ptr Float -> Int -> Int -> IOUArray Int Float -> IO ()
 copyEmbedding basePtr weightOff size out = go 0
@@ -390,15 +439,15 @@ matmul basePtr out input weightOff n d = goRows 0
     goRows !row
       | row == d = pure ()
       | otherwise = do
-          val <- dotRow row 0 0
+          val <- goDot row 0 0
           unsafeWrite out row val
           goRows (row + 1)
-    dotRow !row !j !acc
+    goDot !row !j !acc
       | j == n = pure acc
       | otherwise = do
           x <- unsafeRead input j
           w <- peekElemOff basePtr (weightOff + row * n + j)
-          dotRow row (j + 1) (acc + w * x)
+          goDot row (j + 1) (acc + w * x)
 {-# INLINE matmul #-}
 
 matmulIntoCache :: Ptr Float -> IOUArray Int Float -> Int -> IOUArray Int Float -> Int -> Int -> Int -> IO ()
@@ -407,15 +456,15 @@ matmulIntoCache basePtr cache cacheOff input weightOff n d = goRows 0
     goRows !row
       | row == d = pure ()
       | otherwise = do
-          val <- dotRow row 0 0
+          val <- goDot row 0 0
           unsafeWrite cache (cacheOff + row) val
           goRows (row + 1)
-    dotRow !row !j !acc
+    goDot !row !j !acc
       | j == n = pure acc
       | otherwise = do
           x <- unsafeRead input j
           w <- peekElemOff basePtr (weightOff + row * n + j)
-          dotRow row (j + 1) (acc + w * x)
+          goDot row (j + 1) (acc + w * x)
 {-# INLINE matmulIntoCache #-}
 
 prepareRope :: RunState -> Int -> Int -> Int -> IO ()
