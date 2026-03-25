@@ -4,6 +4,7 @@ module Main where
 
 import Control.Monad (forM, forM_, unless, when)
 import Data.Array.IO
+import Data.Array.Base (unsafeRead, unsafeWrite)
 import Data.Bits
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Internal as BSI
@@ -77,6 +78,8 @@ data RunState = RunState
   , rsLogits :: !(IOUArray Int Float)
   , rsKeyCache :: !(IOUArray Int Float)
   , rsValueCache :: !(IOUArray Int Float)
+  , rsRopeReal :: !(IOUArray Int Float)
+  , rsRopeImag :: !(IOUArray Int Float)
   }
 
 data Sampler = Sampler
@@ -249,6 +252,8 @@ allocRunState cfg = do
   logits <- newArray (0, cfgVocabSize cfg - 1) 0
   keyCache <- newArray (0, cacheSize - 1) 0
   valueCache <- newArray (0, cacheSize - 1) 0
+  ropeReal <- newArray (0, dim `div` 2 - 1) 0
+  ropeImag <- newArray (0, dim `div` 2 - 1) 0
   pure RunState
     { rsX = x
     , rsXb = xb
@@ -260,6 +265,8 @@ allocRunState cfg = do
     , rsLogits = logits
     , rsKeyCache = keyCache
     , rsValueCache = valueCache
+    , rsRopeReal = ropeReal
+    , rsRopeImag = ropeImag
     }
 
 buildSampler :: Int -> Float -> Float -> Word64 -> IO Sampler
@@ -288,11 +295,16 @@ generate transformer st tokenizer sampler prompt steps = do
       loop !pos !token !promptIndex !startMs
         | pos >= steps = finish pos startMs
         | otherwise = do
-            forward transformer st token pos
+            forwardBody transformer st token pos
             next <-
               if promptIndex < promptLen - 1
                 then pure (promptTokens !! (promptIndex + 1))
-                else sampleToken sampler (rsLogits st)
+                else
+                  if spTemperature sampler == 0
+                    then logitsArgmax transformer st
+                    else do
+                      writeLogits transformer st
+                      sampleToken sampler (rsLogits st)
             let pos' = pos + 1
             if next == 1
               then finish pos' startMs
@@ -306,8 +318,8 @@ generate transformer st tokenizer sampler prompt steps = do
                 loop pos' next (promptIndex + 1) nowStart
   loop 0 firstTok 0 Nothing
 
-forward :: Transformer -> RunState -> Int -> Int -> IO ()
-forward tr st token pos =
+forwardBody :: Transformer -> RunState -> Int -> Int -> IO ()
+forwardBody tr st token pos =
   withFloatPtr tr $ \basePtr -> do
     let cfg = trConfig tr
         w = trWeights tr
@@ -316,42 +328,101 @@ forward tr st token pos =
         kvMul = cfgHeads cfg `div` cfgKvHeads cfg
         hiddenDim = cfgHiddenDim cfg
         headSize = dim `div` cfgHeads cfg
+        nLayers = cfgLayers cfg
     copyEmbedding basePtr (wTokenEmbedding w + token * dim) dim (rsX st)
-    forM_ [0 .. cfgLayers cfg - 1] $ \layer -> do
-      rmsnorm (rsXb st) (rsX st) basePtr (wRmsAtt w + layer * dim) dim
-      let loff = layer * cfgSeqLen cfg * kvDim
-          kOff = loff + pos * kvDim
-          vOff = loff + pos * kvDim
-      matmul basePtr (rsQ st) (rsXb st) (wWq w + layer * dim * dim) dim dim
-      matmulIntoCache basePtr (rsKeyCache st) kOff (rsXb st) (wWk w + layer * dim * kvDim) dim kvDim
-      matmulIntoCache basePtr (rsValueCache st) vOff (rsXb st) (wWv w + layer * dim * kvDim) dim kvDim
-      applyRope cfg st layer pos kvDim headSize kOff
-      attention cfg st layer pos kvDim kvMul headSize loff
-      matmul basePtr (rsXb2 st) (rsXb st) (wWo w + layer * dim * dim) dim dim
-      addArrays (rsX st) (rsXb2 st) dim
-      rmsnorm (rsXb st) (rsX st) basePtr (wRmsFfn w + layer * dim) dim
-      matmul basePtr (rsHb st) (rsXb st) (wW1 w + layer * dim * hiddenDim) dim hiddenDim
-      matmul basePtr (rsHb2 st) (rsXb st) (wW3 w + layer * dim * hiddenDim) dim hiddenDim
-      swiglu (rsHb st) (rsHb2 st) hiddenDim
-      matmul basePtr (rsXb st) (rsHb st) (wW2 w + layer * dim * hiddenDim) hiddenDim dim
-      addArrays (rsX st) (rsXb st) dim
+    prepareRope st pos dim headSize
+    let loopLayers !layer
+          | layer == nLayers = pure ()
+          | otherwise = do
+              rmsnorm (rsXb st) (rsX st) basePtr (wRmsAtt w + layer * dim) dim
+              let loff = layer * cfgSeqLen cfg * kvDim
+                  kOff = loff + pos * kvDim
+                  vOff = loff + pos * kvDim
+              matmul basePtr (rsQ st) (rsXb st) (wWq w + layer * dim * dim) dim dim
+              matmulIntoCache basePtr (rsKeyCache st) kOff (rsXb st) (wWk w + layer * dim * kvDim) dim kvDim
+              matmulIntoCache basePtr (rsValueCache st) vOff (rsXb st) (wWv w + layer * dim * kvDim) dim kvDim
+              applyRope st kvDim dim kOff
+              attention cfg st layer pos kvDim kvMul headSize loff
+              matmul basePtr (rsXb2 st) (rsXb st) (wWo w + layer * dim * dim) dim dim
+              addArrays (rsX st) (rsXb2 st) dim
+              rmsnorm (rsXb st) (rsX st) basePtr (wRmsFfn w + layer * dim) dim
+              matmul basePtr (rsHb st) (rsXb st) (wW1 w + layer * dim * hiddenDim) dim hiddenDim
+              matmul basePtr (rsHb2 st) (rsXb st) (wW3 w + layer * dim * hiddenDim) dim hiddenDim
+              swiglu (rsHb st) (rsHb2 st) hiddenDim
+              matmul basePtr (rsXb st) (rsHb st) (wW2 w + layer * dim * hiddenDim) hiddenDim dim
+              addArrays (rsX st) (rsXb st) dim
+              loopLayers (layer + 1)
+    loopLayers 0
     rmsnorm (rsX st) (rsX st) basePtr (wRmsFinal w) dim
+{-# INLINE forwardBody #-}
+
+writeLogits :: Transformer -> RunState -> IO ()
+writeLogits tr st =
+  withFloatPtr tr $ \basePtr -> do
+    let cfg = trConfig tr
+        w = trWeights tr
     matmul basePtr (rsLogits st) (rsX st) (wCls w) dim (cfgVocabSize cfg)
+ where
+  cfg = trConfig tr
+  w = trWeights tr
+  dim = cfgDim cfg
+{-# INLINE writeLogits #-}
+
+logitsArgmax :: Transformer -> RunState -> IO Int
+logitsArgmax tr st =
+  withFloatPtr tr $ \basePtr -> do
+    let cfg = trConfig tr
+        w = trWeights tr
+        dim = cfgDim cfg
+        vocabSize = cfgVocabSize cfg
+        weightOff = wCls w
+    first <- dotRow basePtr weightOff dim (rsX st) 0
+    go basePtr weightOff dim vocabSize 1 0 first
+ where
+  go !basePtr !weightOff !dim !vocabSize !i !bestIdx !bestVal
+    | i == vocabSize = pure bestIdx
+    | otherwise = do
+        val <- dotRow basePtr (weightOff + i * dim) dim (rsX st) 0
+        if val > bestVal
+          then go basePtr weightOff dim vocabSize (i + 1) i val
+          else go basePtr weightOff dim vocabSize (i + 1) bestIdx bestVal
+{-# INLINE logitsArgmax #-}
+
+dotRow :: Ptr Float -> Int -> Int -> IOUArray Int Float -> Int -> IO Float
+dotRow basePtr weightOff n input row = go 0 0
+ where
+  rowOff = weightOff + row * n
+  go !j !acc
+    | j == n = pure acc
+    | otherwise = do
+        x <- unsafeRead input j
+        w <- peekElemOff basePtr (rowOff + j)
+        go (j + 1) (acc + w * x)
+{-# INLINE dotRow #-}
 
 copyEmbedding :: Ptr Float -> Int -> Int -> IOUArray Int Float -> IO ()
-copyEmbedding basePtr weightOff size out = do
-  forM_ [0 .. size - 1] $ \i -> do
-    v <- peekElemOff basePtr (weightOff + i)
-    writeArray out i v
+copyEmbedding basePtr weightOff size out = go 0
+ where
+  go !i
+    | i == size = pure ()
+    | otherwise = do
+        v <- peekElemOff basePtr (weightOff + i)
+        unsafeWrite out i v
+        go (i + 1)
 
 rmsnorm :: IOUArray Int Float -> IOUArray Int Float -> Ptr Float -> Int -> Int -> IO ()
 rmsnorm out input basePtr weightOff size = do
   ss <- sumSquares input size
-  let scale = 1.0 / sqrt (ss / fromIntegral size + 1e-5)
-  forM_ [0 .. size - 1] $ \i -> do
-    x <- readArray input i
-    w <- peekElemOff basePtr (weightOff + i)
-    writeArray out i (w * realToFrac scale * x)
+  let !scale = 1.0 / sqrt (ss / fromIntegral size + 1e-5)
+  go 0 scale
+ where
+  go !i !scale
+    | i == size = pure ()
+    | otherwise = do
+        x <- unsafeRead input i
+        w <- peekElemOff basePtr (weightOff + i)
+        unsafeWrite out i (w * scale * x)
+        go (i + 1) scale
 
 sumSquares :: IOUArray Int Float -> Int -> IO Float
 sumSquares arr size = go 0 0
@@ -359,101 +430,155 @@ sumSquares arr size = go 0 0
   go !i !acc
     | i == size = pure acc
     | otherwise = do
-        x <- readArray arr i
+        x <- unsafeRead arr i
         go (i + 1) (acc + x * x)
 
 matmul :: Ptr Float -> IOUArray Int Float -> IOUArray Int Float -> Int -> Int -> Int -> IO ()
-matmul basePtr out input weightOff n d =
-  forM_ [0 .. d - 1] $ \i -> do
-    val <- dotRow i 0 0
-    writeArray out i val
+matmul basePtr out input weightOff n d = goRows 0
    where
-    dotRow !row !j !acc
+    goRows !row
+      | row == d = pure ()
+      | otherwise = do
+          val <- goDot row 0 0
+          unsafeWrite out row val
+          goRows (row + 1)
+    goDot !row !j !acc
       | j == n = pure acc
       | otherwise = do
-          x <- readArray input j
+          x <- unsafeRead input j
           w <- peekElemOff basePtr (weightOff + row * n + j)
-          dotRow row (j + 1) (acc + w * x)
+          goDot row (j + 1) (acc + w * x)
+{-# INLINE matmul #-}
 
 matmulIntoCache :: Ptr Float -> IOUArray Int Float -> Int -> IOUArray Int Float -> Int -> Int -> Int -> IO ()
-matmulIntoCache basePtr cache cacheOff input weightOff n d =
-  forM_ [0 .. d - 1] $ \i -> do
-    val <- dotRow i 0 0
-    writeArray cache (cacheOff + i) val
+matmulIntoCache basePtr cache cacheOff input weightOff n d = goRows 0
    where
-    dotRow !row !j !acc
+    goRows !row
+      | row == d = pure ()
+      | otherwise = do
+          val <- goDot row 0 0
+          unsafeWrite cache (cacheOff + row) val
+          goRows (row + 1)
+    goDot !row !j !acc
       | j == n = pure acc
       | otherwise = do
-          x <- readArray input j
+          x <- unsafeRead input j
           w <- peekElemOff basePtr (weightOff + row * n + j)
-          dotRow row (j + 1) (acc + w * x)
+          goDot row (j + 1) (acc + w * x)
+{-# INLINE matmulIntoCache #-}
 
-applyRope :: Config -> RunState -> Int -> Int -> Int -> Int -> Int -> IO ()
-applyRope cfg st _layer pos kvDim headSize kOff =
-  forM_ [0,2 .. cfgDim cfg - 2] $ \i -> do
-    let headDim = i `mod` headSize
-        freq = 1.0 / (10000.0 ** (fromIntegral headDim / fromIntegral headSize) :: Double)
-        val = fromIntegral pos * freq
-        fcr = realToFrac (cos val)
-        fci = realToFrac (sin val)
-    rotatePair (rsQ st) i fcr fci
-    when (i < kvDim) $
-      rotatePairCache (rsKeyCache st) (kOff + i) fcr fci
+prepareRope :: RunState -> Int -> Int -> Int -> IO ()
+prepareRope st pos dim headSize = go 0
+ where
+  go !i
+    | i >= dim = pure ()
+    | otherwise = do
+        let headDim = i `mod` headSize
+            freq = 1.0 / (10000.0 ** (fromIntegral headDim / fromIntegral headSize) :: Double)
+            val = fromIntegral pos * freq
+            j = i `quot` 2
+        unsafeWrite (rsRopeReal st) j (realToFrac (cos val))
+        unsafeWrite (rsRopeImag st) j (realToFrac (sin val))
+        go (i + 2)
+{-# INLINE prepareRope #-}
+
+applyRope :: RunState -> Int -> Int -> Int -> IO ()
+applyRope st kvDim dim kOff = go 0
+ where
+  go !i
+    | i >= dim = pure ()
+    | otherwise = do
+        let j = i `quot` 2
+        fcr <- unsafeRead (rsRopeReal st) j
+        fci <- unsafeRead (rsRopeImag st) j
+        rotatePair (rsQ st) i fcr fci
+        when (i < kvDim) $
+          rotatePairCache (rsKeyCache st) (kOff + i) fcr fci
+        go (i + 2)
+{-# INLINE applyRope #-}
 
 rotatePair :: IOUArray Int Float -> Int -> Float -> Float -> IO ()
 rotatePair arr idx fcr fci = do
-  v0 <- readArray arr idx
-  v1 <- readArray arr (idx + 1)
-  writeArray arr idx (v0 * fcr - v1 * fci)
-  writeArray arr (idx + 1) (v0 * fci + v1 * fcr)
+  v0 <- unsafeRead arr idx
+  v1 <- unsafeRead arr (idx + 1)
+  unsafeWrite arr idx (v0 * fcr - v1 * fci)
+  unsafeWrite arr (idx + 1) (v0 * fci + v1 * fcr)
 
 rotatePairCache :: IOUArray Int Float -> Int -> Float -> Float -> IO ()
 rotatePairCache arr idx fcr fci = do
-  v0 <- readArray arr idx
-  v1 <- readArray arr (idx + 1)
-  writeArray arr idx (v0 * fcr - v1 * fci)
-  writeArray arr (idx + 1) (v0 * fci + v1 * fcr)
+  v0 <- unsafeRead arr idx
+  v1 <- unsafeRead arr (idx + 1)
+  unsafeWrite arr idx (v0 * fcr - v1 * fci)
+  unsafeWrite arr (idx + 1) (v0 * fci + v1 * fcr)
 
 attention :: Config -> RunState -> Int -> Int -> Int -> Int -> Int -> Int -> IO ()
-attention cfg st _layer pos kvDim kvMul headSize loff =
-  forM_ [0 .. cfgHeads cfg - 1] $ \h -> do
-    let attBase = h * cfgSeqLen cfg
-        xbBase = h * headSize
-    forM_ [0 .. pos] $ \t -> do
-      score <- qkDot 0 0 h t
-      writeArray (rsAtt st) (attBase + t) (score / sqrt (fromIntegral headSize))
-    softmaxPrefix (rsAtt st) attBase (pos + 1)
-    forM_ [0 .. headSize - 1] $ \i -> writeArray (rsXb st) (xbBase + i) 0
-    forM_ [0 .. pos] $ \t -> do
-      a <- readArray (rsAtt st) (attBase + t)
-      let vBase = loff + t * kvDim + (h `div` kvMul) * headSize
-      forM_ [0 .. headSize - 1] $ \i -> do
-        old <- readArray (rsXb st) (xbBase + i)
-        v <- readArray (rsValueCache st) (vBase + i)
-        writeArray (rsXb st) (xbBase + i) (old + a * v)
+attention cfg st _layer pos kvDim kvMul headSize loff = goHeads 0
  where
+  nHeads = cfgHeads cfg
+  seqLen = cfgSeqLen cfg
+  !invSqrtHeadSize = recip (sqrt (fromIntegral headSize))
+  goHeads !h
+    | h == nHeads = pure ()
+    | otherwise = do
+        let attBase = h * seqLen
+            xbBase = h * headSize
+            kvHeadBase = (h `div` kvMul) * headSize
+        goScores h attBase 0
+        softmaxPrefix (rsAtt st) attBase (pos + 1)
+        zeroXb xbBase 0
+        goTimesteps attBase xbBase kvHeadBase 0
+        goHeads (h + 1)
+  goScores !h !attBase !t
+    | t > pos = pure ()
+    | otherwise = do
+        score <- qkDot 0 0 h t
+        unsafeWrite (rsAtt st) (attBase + t) (score * invSqrtHeadSize)
+        goScores h attBase (t + 1)
+  zeroXb !xbBase !i
+    | i == headSize = pure ()
+    | otherwise = do
+        unsafeWrite (rsXb st) (xbBase + i) 0
+        zeroXb xbBase (i + 1)
+  goTimesteps !attBase !xbBase !kvHeadBase !t
+    | t > pos = pure ()
+    | otherwise = do
+        a <- unsafeRead (rsAtt st) (attBase + t)
+        let vBase = loff + t * kvDim + kvHeadBase
+        accumulate xbBase vBase a 0
+        goTimesteps attBase xbBase kvHeadBase (t + 1)
+  accumulate !xbBase !vBase !a !i
+    | i == headSize = pure ()
+    | otherwise = do
+        old <- unsafeRead (rsXb st) (xbBase + i)
+        v <- unsafeRead (rsValueCache st) (vBase + i)
+        unsafeWrite (rsXb st) (xbBase + i) (old + a * v)
+        accumulate xbBase vBase a (i + 1)
   qkDot !i !acc h t
     | i == headSize = pure acc
     | otherwise = do
-        q <- readArray (rsQ st) (h * headSize + i)
-        k <- readArray (rsKeyCache st) (loff + t * kvDim + (h `div` kvMul) * headSize + i)
+        q <- unsafeRead (rsQ st) (h * headSize + i)
+        k <- unsafeRead (rsKeyCache st) (loff + t * kvDim + (h `div` kvMul) * headSize + i)
         qkDot (i + 1) (acc + q * k) h t
 
 softmaxPrefix :: IOUArray Int Float -> Int -> Int -> IO ()
 softmaxPrefix arr off size = do
   maxVal <- foldRead arr off size max (-1 / 0)
   sumExp <- goExp 0 0 maxVal
-  forM_ [0 .. size - 1] $ \i -> do
-    x <- readArray arr (off + i)
-    writeArray arr (off + i) (x / sumExp)
+  goNorm 0 sumExp
  where
   goExp !i !acc !maxVal
     | i == size = pure acc
     | otherwise = do
-        x <- readArray arr (off + i)
+        x <- unsafeRead arr (off + i)
         let ex = exp (x - maxVal)
-        writeArray arr (off + i) ex
+        unsafeWrite arr (off + i) ex
         goExp (i + 1) (acc + ex) maxVal
+  goNorm !i !sumExp
+    | i == size = pure ()
+    | otherwise = do
+        x <- unsafeRead arr (off + i)
+        unsafeWrite arr (off + i) (x / sumExp)
+        goNorm (i + 1) sumExp
 
 foldRead :: IOUArray Int Float -> Int -> Int -> (Float -> Float -> Float) -> Float -> IO Float
 foldRead arr off size f z = go 0 z
@@ -461,23 +586,32 @@ foldRead arr off size f z = go 0 z
   go !i !acc
     | i == size = pure acc
     | otherwise = do
-        x <- readArray arr (off + i)
+        x <- unsafeRead arr (off + i)
         go (i + 1) (f acc x)
 
 addArrays :: IOUArray Int Float -> IOUArray Int Float -> Int -> IO ()
-addArrays dst src size =
-  forM_ [0 .. size - 1] $ \i -> do
-    a <- readArray dst i
-    b <- readArray src i
-    writeArray dst i (a + b)
+addArrays dst src size = go 0
+ where
+  go !i
+    | i == size = pure ()
+    | otherwise = do
+        a <- unsafeRead dst i
+        b <- unsafeRead src i
+        unsafeWrite dst i (a + b)
+        go (i + 1)
 
 swiglu :: IOUArray Int Float -> IOUArray Int Float -> Int -> IO ()
-swiglu hb hb2 hiddenDim =
-  forM_ [0 .. hiddenDim - 1] $ \i -> do
-    x <- readArray hb i
-    x2 <- readArray hb2 i
-    let silu = x * (1 / (1 + exp (-x)))
-    writeArray hb i (silu * x2)
+swiglu hb hb2 hiddenDim = go 0
+ where
+  go !i
+    | i == hiddenDim = pure ()
+    | otherwise = do
+        x <- unsafeRead hb i
+        x2 <- unsafeRead hb2 i
+        let silu = x * (1 / (1 + exp (-x)))
+        unsafeWrite hb i (silu * x2)
+        go (i + 1)
+{-# INLINE swiglu #-}
 
 decode :: Tokenizer -> Int -> Int -> IO String
 decode tk prevToken token = do
@@ -562,12 +696,12 @@ sampleToken sampler logits
         else sampleTopP logits (spVocabSize sampler) (spTopP sampler) coin
 
 sampleArgmax :: IOUArray Int Float -> Int -> IO Int
-sampleArgmax arr size = go 1 0 =<< readArray arr 0
+sampleArgmax arr size = go 1 0 =<< unsafeRead arr 0
  where
   go !i !bestIdx !bestVal
     | i == size = pure bestIdx
     | otherwise = do
-        x <- readArray arr i
+        x <- unsafeRead arr i
         if x > bestVal
           then go (i + 1) i x
           else go (i + 1) bestIdx bestVal
