@@ -21,7 +21,7 @@ import Data.Time.Clock.POSIX (getPOSIXTime)
 import Data.Word (Word32, Word64, Word8)
 import Foreign.ForeignPtr (ForeignPtr, withForeignPtr)
 import Foreign.Ptr (Ptr, castPtr, plusPtr)
-import Foreign.Storable (peekElemOff)
+import Foreign.Storable (peekElemOff, sizeOf)
 import System.Environment (getArgs)
 import System.Exit (die)
 import System.IO (hFlush, hPutStrLn, stderr, stdout)
@@ -376,28 +376,30 @@ forward tr st token pos =
     matmul basePtr (rsLogits st) (rsX st) (wCls w) dim (cfgVocabSize cfg)
 
 copyEmbedding :: Ptr Float -> Int -> Int -> IOUArray Int Float -> IO ()
-copyEmbedding basePtr weightOff size out = go 0
+copyEmbedding basePtr weightOff size out = go 0 (floatPtrOffset basePtr weightOff)
  where
-  go !i
+  go !i !ptr
     | i == size = pure ()
     | otherwise = do
-        v <- peekElemOff basePtr (weightOff + i)
+        v <- peekElemOff ptr 0
         unsafeWrite out i v
-        go (i + 1)
+        go (i + 1) (floatPtrOffset ptr 1)
+{-# INLINE copyEmbedding #-}
 
 rmsnorm :: IOUArray Int Float -> IOUArray Int Float -> Ptr Float -> Int -> Int -> IO ()
 rmsnorm out input basePtr weightOff size = do
   ss <- sumSquares input size
   let !scale = 1.0 / sqrt (ss / fromIntegral size + 1e-5)
-  go 0 scale
+  go 0 scale (floatPtrOffset basePtr weightOff)
  where
-  go !i !scale
+  go !i !scale !wPtr
     | i == size = pure ()
     | otherwise = do
         x <- unsafeRead input i
-        w <- peekElemOff basePtr (weightOff + i)
+        w <- peekElemOff wPtr 0
         unsafeWrite out i (w * scale * x)
-        go (i + 1) scale
+        go (i + 1) scale (floatPtrOffset wPtr 1)
+{-# INLINE rmsnorm #-}
 
 sumSquares :: IOUArray Int Float -> Int -> IO Float
 sumSquares arr size = go 0 0
@@ -414,15 +416,16 @@ matmul basePtr out input weightOff n d = goRows 0
     goRows !row
       | row == d = pure ()
       | otherwise = do
-          val <- dotRow row 0 0
+          let rowPtr = floatPtrOffset basePtr (weightOff + row * n)
+          val <- dotRow rowPtr 0 0
           unsafeWrite out row val
           goRows (row + 1)
-    dotRow !row !j !acc
+    dotRow !rowPtr !j !acc
       | j == n = pure acc
       | otherwise = do
           x <- unsafeRead input j
-          w <- peekElemOff basePtr (weightOff + row * n + j)
-          dotRow row (j + 1) (acc + w * x)
+          w <- peekElemOff rowPtr j
+          dotRow rowPtr (j + 1) (acc + w * x)
 {-# INLINE matmul #-}
 
 matmulIntoCache :: Ptr Float -> IOUArray Int Float -> Int -> IOUArray Int Float -> Int -> Int -> Int -> IO ()
@@ -431,15 +434,16 @@ matmulIntoCache basePtr cache cacheOff input weightOff n d = goRows 0
     goRows !row
       | row == d = pure ()
       | otherwise = do
-          val <- dotRow row 0 0
+          let rowPtr = floatPtrOffset basePtr (weightOff + row * n)
+          val <- dotRow rowPtr 0 0
           unsafeWrite cache (cacheOff + row) val
           goRows (row + 1)
-    dotRow !row !j !acc
+    dotRow !rowPtr !j !acc
       | j == n = pure acc
       | otherwise = do
           x <- unsafeRead input j
-          w <- peekElemOff basePtr (weightOff + row * n + j)
-          dotRow row (j + 1) (acc + w * x)
+          w <- peekElemOff rowPtr j
+          dotRow rowPtr (j + 1) (acc + w * x)
 {-# INLINE matmulIntoCache #-}
 
 applyRope :: Config -> RunState -> Int -> Int -> Int -> Int -> Int -> IO ()
@@ -482,19 +486,20 @@ attention cfg st _layer pos kvDim kvMul headSize loff = goHeads 0
     | h == nHeads = pure ()
     | otherwise = do
         let attBase = h * seqLen
+            qBase = h * headSize
             xbBase = h * headSize
             kvHeadBase = (h `div` kvMul) * headSize
-        goScores h attBase 0
+        goScores qBase attBase kvHeadBase 0
         softmaxPrefix (rsAtt st) attBase (pos + 1)
         zeroXb xbBase 0
         goTimesteps attBase xbBase kvHeadBase 0
         goHeads (h + 1)
-  goScores !h !attBase !t
+  goScores !qBase !attBase !kvHeadBase !t
     | t > pos = pure ()
     | otherwise = do
-        score <- qkDot 0 0 h t
+        score <- qkDot qBase (loff + t * kvDim + kvHeadBase) 0 0
         unsafeWrite (rsAtt st) (attBase + t) (score * invSqrtHeadSize)
-        goScores h attBase (t + 1)
+        goScores qBase attBase kvHeadBase (t + 1)
   zeroXb !xbBase !i
     | i == headSize = pure ()
     | otherwise = do
@@ -514,12 +519,12 @@ attention cfg st _layer pos kvDim kvMul headSize loff = goHeads 0
         v <- unsafeRead (rsValueCache st) (vBase + i)
         unsafeWrite (rsXb st) (xbBase + i) (old + a * v)
         accumulate xbBase vBase a (i + 1)
-  qkDot !i !acc h t
+  qkDot !qBase !kBase !i !acc
     | i == headSize = pure acc
     | otherwise = do
-        q <- unsafeRead (rsQ st) (h * headSize + i)
-        k <- unsafeRead (rsKeyCache st) (loff + t * kvDim + (h `div` kvMul) * headSize + i)
-        qkDot (i + 1) (acc + q * k) h t
+        q <- unsafeRead (rsQ st) (qBase + i)
+        k <- unsafeRead (rsKeyCache st) (kBase + i)
+        qkDot qBase kBase (i + 1) (acc + q * k)
 
 softmaxPrefix :: IOUArray Int Float -> Int -> Int -> IO ()
 softmaxPrefix arr off size = do
@@ -722,6 +727,10 @@ withFloatPtr :: Transformer -> (Ptr Float -> IO a) -> IO a
 withFloatPtr tr action =
   withForeignPtr (trFp tr) $ \raw ->
     action (castPtr (raw `plusPtr` trByteOffset tr))
+
+floatPtrOffset :: Ptr Float -> Int -> Ptr Float
+floatPtrOffset ptr n = ptr `plusPtr` (n * sizeOf (undefined :: Float))
+{-# INLINE floatPtrOffset #-}
 
 readInt32LE :: BS.ByteString -> Int -> Int
 readInt32LE bs i =
