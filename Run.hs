@@ -78,6 +78,8 @@ data RunState = RunState
   , rsLogits :: !(IOUArray Int Float)
   , rsKeyCache :: !(IOUArray Int Float)
   , rsValueCache :: !(IOUArray Int Float)
+  , rsRopeReal :: !(IOUArray Int Float)
+  , rsRopeImag :: !(IOUArray Int Float)
   }
 
 data Sampler = Sampler
@@ -240,6 +242,7 @@ allocRunState cfg = do
       hiddenDim = cfgHiddenDim cfg
       kvDim = dim * cfgKvHeads cfg `div` cfgHeads cfg
       cacheSize = cfgLayers cfg * cfgSeqLen cfg * kvDim
+      ropePairs = cfgSeqLen cfg * (dim `div` 2)
   x <- newArray (0, dim - 1) 0
   xb <- newArray (0, dim - 1) 0
   xb2 <- newArray (0, dim - 1) 0
@@ -250,6 +253,9 @@ allocRunState cfg = do
   logits <- newArray (0, cfgVocabSize cfg - 1) 0
   keyCache <- newArray (0, cacheSize - 1) 0
   valueCache <- newArray (0, cacheSize - 1) 0
+  ropeReal <- newArray (0, ropePairs - 1) 0
+  ropeImag <- newArray (0, ropePairs - 1) 0
+  initRopeCache cfg ropeReal ropeImag
   pure RunState
     { rsX = x
     , rsXb = xb
@@ -261,7 +267,32 @@ allocRunState cfg = do
     , rsLogits = logits
     , rsKeyCache = keyCache
     , rsValueCache = valueCache
+    , rsRopeReal = ropeReal
+    , rsRopeImag = ropeImag
     }
+
+initRopeCache :: Config -> IOUArray Int Float -> IOUArray Int Float -> IO ()
+initRopeCache cfg ropeReal ropeImag = goPos 0
+ where
+  dim = cfgDim cfg
+  halfDim = dim `div` 2
+  headSize = dim `div` cfgHeads cfg
+  seqLen = cfgSeqLen cfg
+  goPos !pos
+    | pos == seqLen = pure ()
+    | otherwise = do
+        goDim pos 0
+        goPos (pos + 1)
+  goDim !pos !i
+    | i >= dim = pure ()
+    | otherwise = do
+        let headDim = i `mod` headSize
+            freq = 1.0 / (10000.0 ** (fromIntegral headDim / fromIntegral headSize) :: Double)
+            val = fromIntegral pos * freq
+            idx = pos * halfDim + (i `quot` 2)
+        unsafeWrite ropeReal idx (realToFrac (cos val))
+        unsafeWrite ropeImag idx (realToFrac (sin val))
+        goDim pos (i + 2)
 
 buildSampler :: Int -> Float -> Float -> Word64 -> IO Sampler
 buildSampler vocabSize temperature topP seed = do
@@ -415,14 +446,13 @@ applyRope :: Config -> RunState -> Int -> Int -> Int -> Int -> Int -> IO ()
 applyRope cfg st _layer pos kvDim headSize kOff = go 0
  where
   dim = cfgDim cfg
+  halfDim = dim `div` 2
   go !i
     | i >= dim = pure ()
     | otherwise = do
-        let headDim = i `mod` headSize
-            freq = 1.0 / (10000.0 ** (fromIntegral headDim / fromIntegral headSize) :: Double)
-            val = fromIntegral pos * freq
-            fcr = realToFrac (cos val)
-            fci = realToFrac (sin val)
+        let idx = pos * halfDim + (i `quot` 2)
+        fcr <- unsafeRead (rsRopeReal st) idx
+        fci <- unsafeRead (rsRopeImag st) idx
         rotatePair (rsQ st) i fcr fci
         when (i < kvDim) $
           rotatePairCache (rsKeyCache st) (kOff + i) fcr fci
