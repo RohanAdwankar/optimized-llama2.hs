@@ -78,6 +78,8 @@ data RunState = RunState
   , rsLogits :: !(IOUArray Int Float)
   , rsKeyCache :: !(IOUArray Int Float)
   , rsValueCache :: !(IOUArray Int Float)
+  , rsRopeReal :: !(IOUArray Int Float)
+  , rsRopeImag :: !(IOUArray Int Float)
   }
 
 data Sampler = Sampler
@@ -250,6 +252,8 @@ allocRunState cfg = do
   logits <- newArray (0, cfgVocabSize cfg - 1) 0
   keyCache <- newArray (0, cacheSize - 1) 0
   valueCache <- newArray (0, cacheSize - 1) 0
+  ropeReal <- newArray (0, dim `div` 2 - 1) 0
+  ropeImag <- newArray (0, dim `div` 2 - 1) 0
   pure RunState
     { rsX = x
     , rsXb = xb
@@ -261,6 +265,8 @@ allocRunState cfg = do
     , rsLogits = logits
     , rsKeyCache = keyCache
     , rsValueCache = valueCache
+    , rsRopeReal = ropeReal
+    , rsRopeImag = ropeImag
     }
 
 buildSampler :: Int -> Float -> Float -> Word64 -> IO Sampler
@@ -319,6 +325,7 @@ forward tr st token pos =
         headSize = dim `div` cfgHeads cfg
         nLayers = cfgLayers cfg
     copyEmbedding basePtr (wTokenEmbedding w + token * dim) dim (rsX st)
+    prepareRope st pos dim headSize
     let loopLayers !layer
           | layer == nLayers = pure ()
           | otherwise = do
@@ -329,7 +336,7 @@ forward tr st token pos =
               matmul basePtr (rsQ st) (rsXb st) (wWq w + layer * dim * dim) dim dim
               matmulIntoCache basePtr (rsKeyCache st) kOff (rsXb st) (wWk w + layer * dim * kvDim) dim kvDim
               matmulIntoCache basePtr (rsValueCache st) vOff (rsXb st) (wWv w + layer * dim * kvDim) dim kvDim
-              applyRope cfg st layer pos kvDim headSize kOff
+              applyRope st kvDim dim kOff
               attention cfg st layer pos kvDim kvMul headSize loff
               matmul basePtr (rsXb2 st) (rsXb st) (wWo w + layer * dim * dim) dim dim
               addArrays (rsX st) (rsXb2 st) dim
@@ -411,22 +418,35 @@ matmulIntoCache basePtr cache cacheOff input weightOff n d = goRows 0
           dotRow row (j + 1) (acc + w * x)
 {-# INLINE matmulIntoCache #-}
 
-applyRope :: Config -> RunState -> Int -> Int -> Int -> Int -> Int -> IO ()
-applyRope cfg st _layer pos kvDim headSize kOff = go 0
+prepareRope :: RunState -> Int -> Int -> Int -> IO ()
+prepareRope st pos dim headSize = go 0
  where
-  dim = cfgDim cfg
   go !i
     | i >= dim = pure ()
     | otherwise = do
         let headDim = i `mod` headSize
             freq = 1.0 / (10000.0 ** (fromIntegral headDim / fromIntegral headSize) :: Double)
             val = fromIntegral pos * freq
-            fcr = realToFrac (cos val)
-            fci = realToFrac (sin val)
+            j = i `quot` 2
+        unsafeWrite (rsRopeReal st) j (realToFrac (cos val))
+        unsafeWrite (rsRopeImag st) j (realToFrac (sin val))
+        go (i + 2)
+{-# INLINE prepareRope #-}
+
+applyRope :: RunState -> Int -> Int -> Int -> IO ()
+applyRope st kvDim dim kOff = go 0
+ where
+  go !i
+    | i >= dim = pure ()
+    | otherwise = do
+        let j = i `quot` 2
+        fcr <- unsafeRead (rsRopeReal st) j
+        fci <- unsafeRead (rsRopeImag st) j
         rotatePair (rsQ st) i fcr fci
         when (i < kvDim) $
           rotatePairCache (rsKeyCache st) (kOff + i) fcr fci
         go (i + 2)
+{-# INLINE applyRope #-}
 
 rotatePair :: IOUArray Int Float -> Int -> Float -> Float -> IO ()
 rotatePair arr idx fcr fci = do
